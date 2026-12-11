@@ -1,0 +1,274 @@
+name: Download video and encode to AV1 + Opus
+
+# This workflow only runs when you press "Run workflow" in the Actions tab.
+# Every option below becomes a box or dropdown button on that screen.
+"on":
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Video link (YouTube, Vimeo, X, direct .mp4 link, etc.)"
+        required: true
+        type: string
+
+      source_quality:
+        description: "Source quality to download (maximum height)"
+        required: true
+        default: "1080p"
+        type: choice
+        options:
+          - "best"
+          - "2160p"
+          - "1440p"
+          - "1080p"
+          - "720p"
+          - "480p"
+          - "360p"
+
+      output_resolution:
+        description: "Output resolution (never upscales a smaller video)"
+        required: true
+        default: "original"
+        type: choice
+        options:
+          - "original"
+          - "2160p"
+          - "1440p"
+          - "1080p"
+          - "720p"
+          - "480p"
+          - "360p"
+
+      crop:
+        description: "Center-crop the picture to this shape"
+        required: true
+        default: "none (keep original shape)"
+        type: choice
+        options:
+          - "none (keep original shape)"
+          - "16:9 (wide / YouTube)"
+          - "9:16 (vertical / Shorts, Reels, TikTok)"
+          - "1:1 (square)"
+          - "4:5 (portrait)"
+          - "4:3 (classic TV)"
+
+      trim_start:
+        description: "Start time, e.g. 00:01:30 (leave 00:00:00 for the beginning)"
+        required: false
+        default: "00:00:00"
+        type: string
+
+      trim_duration:
+        description: "How long to keep from the start time, e.g. 00:02:00 or 120 (leave blank for the whole rest)"
+        required: false
+        default: ""
+        type: string
+
+      crf:
+        description: "AV1 quality (CRF) - lower = better quality, bigger file"
+        required: true
+        default: "30 - balanced (recommended)"
+        type: choice
+        options:
+          - "18 - near-lossless, very big"
+          - "22 - excellent"
+          - "26 - very good"
+          - "30 - balanced (recommended)"
+          - "34 - smaller file"
+          - "38 - much smaller file"
+          - "42 - tiny file, visible quality loss"
+
+      preset:
+        description: "AV1 speed preset - lower = slower encode, smaller file for same quality"
+        required: true
+        default: "6 - balanced (recommended)"
+        type: choice
+        options:
+          - "2 - very slow, best compression"
+          - "4 - slow, better compression"
+          - "6 - balanced (recommended)"
+          - "8 - fast"
+          - "10 - very fast, bigger file"
+          - "12 - fastest, biggest file"
+
+      opus_bitrate:
+        description: "Opus audio quality"
+        required: true
+        default: "128k - balanced (recommended)"
+        type: choice
+        options:
+          - "64k - small, fine for speech"
+          - "96k - good"
+          - "128k - balanced (recommended)"
+          - "160k - very good"
+          - "192k - excellent"
+          - "256k - maximum, big file"
+
+      output_name:
+        description: "Output file name (no extension needed)"
+        required: false
+        default: "video"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download-and-encode:
+    name: Download and encode
+    runs-on: ubuntu-latest
+    # GitHub's hard limit for one job is 6 hours (360 minutes).
+    timeout-minutes: 360
+
+    env:
+      VIDEO_URL: ${{ inputs.video_url }}
+      SOURCE_QUALITY: ${{ inputs.source_quality }}
+      OUTPUT_RESOLUTION: ${{ inputs.output_resolution }}
+      CROP: ${{ inputs.crop }}
+      TRIM_START: ${{ inputs.trim_start }}
+      TRIM_DURATION: ${{ inputs.trim_duration }}
+      CRF_CHOICE: ${{ inputs.crf }}
+      PRESET_CHOICE: ${{ inputs.preset }}
+      OPUS_CHOICE: ${{ inputs.opus_bitrate }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+
+    steps:
+      - name: Install downloader and encoder
+        run: |
+          set -euo pipefail
+          mkdir -p tools output work
+
+          # yt-dlp handles most video sites. [default] adds the extra
+          # pieces YouTube currently needs; deno is its JavaScript helper.
+          python3 -m pip install --quiet --upgrade "yt-dlp[default]"
+          curl -fsSL https://deno.land/install.sh | sh -s -- -y --no-modify-path
+          echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
+
+          # A full FFmpeg build that includes the fast SVT-AV1 encoder
+          # and the Opus audio encoder.
+          curl -fsSL -o /tmp/ffmpeg.tar.xz \
+            https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          tar -xf /tmp/ffmpeg.tar.xz -C tools --strip-components=1
+          echo "$PWD/tools/bin" >> "$GITHUB_PATH"
+
+          yt-dlp --version
+          "$PWD/tools/bin/ffmpeg" -hide_banner -encoders | grep -E 'libsvtav1|libopus'
+
+      - name: Download the video
+        run: |
+          set -euo pipefail
+
+          case "$SOURCE_QUALITY" in
+            best) FORMAT='bv*+ba/b' ;;
+            *)
+              HEIGHT="${SOURCE_QUALITY%p}"
+              # Best video at or under the chosen height, plus best audio.
+              # If a site only offers taller formats, fall back to its best.
+              FORMAT="bv*[height<=${HEIGHT}]+ba/b[height<=${HEIGHT}]/bv*+ba/b"
+              ;;
+          esac
+
+          echo "Downloading at source quality: $SOURCE_QUALITY"
+          yt-dlp \
+            --no-playlist \
+            --newline \
+            --retries 10 \
+            --fragment-retries 10 \
+            --ffmpeg-location "$PWD/tools/bin" \
+            --merge-output-format mkv \
+            -f "$FORMAT" \
+            -o "work/input.%(ext)s" \
+            "$VIDEO_URL"
+
+          ls -lh work/
+
+      - name: Encode to AV1 video + Opus audio
+        run: |
+          set -euo pipefail
+
+          INPUT="$(find work -maxdepth 1 -type f -name 'input.*' | head -n 1)"
+          if [ -z "$INPUT" ]; then
+            echo "::error::The download did not produce a file."
+            exit 1
+          fi
+
+          # Dropdowns look like "30 - balanced"; keep only the number.
+          CRF="${CRF_CHOICE%% *}"
+          PRESET="${PRESET_CHOICE%% *}"
+          OPUS_BITRATE="${OPUS_CHOICE%% *}"
+
+          # Keep the file name simple and safe.
+          SAFE_NAME="$(printf '%s' "$OUTPUT_NAME" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^[._-]*//; s/[._-]*$//')"
+          [ -n "$SAFE_NAME" ] || SAFE_NAME="video"
+          OUTPUT="output/${SAFE_NAME}.mkv"
+
+          # Validate the trim boxes: seconds (90), MM:SS, or HH:MM:SS.
+          TIME_RE='^[0-9]+(\.[0-9]+)?$|^[0-9]+:[0-5][0-9](\.[0-9]+)?$|^[0-9]+:[0-5][0-9]:[0-5][0-9](\.[0-9]+)?$'
+          START="${TRIM_START:-00:00:00}"
+          if ! printf '%s' "$START" | grep -Eq "$TIME_RE"; then
+            echo "::error::Start time '$START' is not valid. Use 90, 01:30, or 00:01:30."
+            exit 1
+          fi
+          DURATION_ARGS=()
+          if [ -n "${TRIM_DURATION:-}" ]; then
+            if ! printf '%s' "$TRIM_DURATION" | grep -Eq "$TIME_RE"; then
+              echo "::error::Duration '$TRIM_DURATION' is not valid. Use 120, 02:00, or 00:02:00."
+              exit 1
+            fi
+            DURATION_ARGS=(-t "$TRIM_DURATION")
+          fi
+
+          # Build the picture filter: optional center-crop, then resize.
+          # Dimensions are forced even, which AV1 requires.
+          FILTERS=()
+          case "$CROP" in
+            16:9*) FILTERS+=("crop='trunc(min(iw,ih*16/9)/2)*2':'trunc(min(ih,iw*9/16)/2)*2'") ;;
+            9:16*) FILTERS+=("crop='trunc(min(iw,ih*9/16)/2)*2':'trunc(min(ih,iw*16/9)/2)*2'") ;;
+            1:1*)  FILTERS+=("crop='trunc(min(iw,ih)/2)*2':'trunc(min(iw,ih)/2)*2'") ;;
+            4:5*)  FILTERS+=("crop='trunc(min(iw,ih*4/5)/2)*2':'trunc(min(ih,iw*5/4)/2)*2'") ;;
+            4:3*)  FILTERS+=("crop='trunc(min(iw,ih*4/3)/2)*2':'trunc(min(ih,iw*3/4)/2)*2'") ;;
+          esac
+
+          if [ "$OUTPUT_RESOLUTION" = "original" ]; then
+            FILTERS+=("scale='trunc(iw/2)*2':'trunc(ih/2)*2'")
+          else
+            OUT_HEIGHT="${OUTPUT_RESOLUTION%p}"
+            # Shrink to at most OUT_HEIGHT tall; never upscale.
+            FILTERS+=("scale='trunc(iw*min(1\\,${OUT_HEIGHT}/ih)/2)*2':'trunc(ih*min(1\\,${OUT_HEIGHT}/ih)/2)*2'")
+          fi
+          FILTERS+=("setsar=1")
+          VF="$(IFS=,; echo "${FILTERS[*]}")"
+
+          echo "Settings: CRF=$CRF preset=$PRESET opus=$OPUS_BITRATE crop=$CROP output=$OUTPUT_RESOLUTION start=$START duration=${TRIM_DURATION:-to end}"
+          ffprobe -hide_banner "$INPUT" || true
+
+          ffmpeg -hide_banner -y \
+            -ss "$START" \
+            -i "$INPUT" \
+            "${DURATION_ARGS[@]}" \
+            -map 0:v:0 \
+            -map "0:a?" \
+            -vf "$VF" \
+            -c:v libsvtav1 \
+            -preset "$PRESET" \
+            -crf "$CRF" \
+            -pix_fmt yuv420p10le \
+            -c:a libopus \
+            -b:a "$OPUS_BITRATE" \
+            -vbr on \
+            -application audio \
+            "$OUTPUT"
+
+          echo "Done:"
+          ls -lh "$OUTPUT"
+          ffprobe -hide_banner "$OUTPUT"
+
+      - name: Upload the finished video
+        uses: actions/upload-artifact@v4
+        with:
+          name: av1-opus-video
+          path: output/
+          if-no-files-found: error
+          # The video is already compressed; zipping it again only wastes time.
+          compression-level: 0
+          # Download it within 7 days, after that GitHub deletes it.
+          retention-days: 7
